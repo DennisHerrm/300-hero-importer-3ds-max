@@ -15,6 +15,7 @@
 // ============================================================
 
 #include "eg3dimport.h"
+#include "schnelle_keys.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2028,11 +2029,26 @@ bool SceneBuilder::BuildModelSkin(const ModelFile& file) {
             continue;
         }
 
-        // update = TRUE nur beim LETZTEN, sonst rechnet Max die
-        // Gewichtstabelle bei jedem Bone neu durch.
+        // Erst auswerten, dann die Bones ohne Neuberechnung anmelden:
+        // so rechnet Skin keine Huellengewichte aus, die gleich
+        // ueberschrieben werden (das waren 87 % der Ladezeit). Hat ein
+        // Vertex keine eigenen Gewichte, braucht er die aus der Huelle -
+        // dann wie frueher mit update = TRUE beim letzten Bone.
+        const size_t vertexCount = submesh.positions.size();
+        bool alleGewichtet = !schnellkeys::AlterWeg() && vertexCount > 0;
+        for (size_t v = 0; v < vertexCount && alleGewichtet; ++v) {
+            bool eigenes = false;
+            for (size_t at = v * 4; at < v * 4 + 4 && at < submesh.weights.size() && !eigenes; ++at) {
+                const size_t local = submesh.boneIndices[at];
+                eigenes = submesh.weights[at] > 0.0f &&
+                          std::find(localBones.begin(), localBones.end(), local) != localBones.end();
+            }
+            alleGewichtet = eigenes;
+        }
+        if (alleGewichtet) node->EvalWorldState(0);
         for (size_t i = 0; i < boneNodes.size(); ++i) {
             const bool last = (i + 1 == boneNodes.size());
-            skinImport->AddBoneEx(boneNodes[i], last ? TRUE : FALSE);
+            skinImport->AddBoneEx(boneNodes[i], last && !alleGewichtet ? TRUE : FALSE);
         }
 
         // ---- Bind-Pose ----
@@ -2108,10 +2124,12 @@ bool SceneBuilder::BuildModelSkin(const ModelFile& file) {
             paletteToSlot[localBones[i]] = static_cast<int>(i);
         }
 
-        const size_t vertexCount = submesh.positions.size();
         int rejected = 0;
 
-        for (size_t v = 0; v < vertexCount; ++v) {
+        for (size_t z = 0; z < vertexCount; ++z) {
+            // Den letzten Vertex zuerst: dann legt Skin seine Liste in
+            // einem Zug an, statt sie je Vertex neu zu ordnen.
+            const size_t v = !alleGewichtet ? z : (z == 0 ? vertexCount - 1 : z - 1);
             Tab<INode*> tabBones;
             Tab<float>  tabWeights;
 
@@ -2412,6 +2430,21 @@ void SceneBuilder::BuildModelAnimation(const ModelFile& file) {
     const double msPerFrame = 1000.0 / static_cast<double>(GetFrameRate());
     const double gapMs = static_cast<double>(offsetFrames) * msPerFrame;
 
+    // Die Keys aller Knoten sammeln und am Ende am Stueck schreiben:
+    // ein SetNodeTM je Key benachrichtigt jedes Mal Knoten, Kinder und
+    // Skin. Zerlegt wird mit Max' eigenem Transform-Controller, die
+    // Werte sind also dieselben.
+    std::vector<schnellkeys::KnochenSpur> spuren(nodes_.size());
+    std::vector<char> gesammelt(nodes_.size(), 0);
+    for (size_t n = 0; n < nodes_.size(); ++n) {
+        Control* tmc = nodes_[n] != nullptr ? nodes_[n]->GetTMController() : nullptr;
+        if (tmc == nullptr || tmc->ClassID() != Class_ID(PRS_CONTROL_CLASS_ID, 0)) continue;
+        if (!spuren[n].Uebernimm(nodes_[n], tmc->GetRotationController(), tmc->GetPositionController(),
+                                 tmc->GetScaleController())) continue;
+        spuren[n].Sammle();
+        gesammelt[n] = 1;
+    }
+
     clipRanges_.clear();
     double offsetMs = gapMs;
     double totalMs = 0.0;
@@ -2530,6 +2563,8 @@ void SceneBuilder::BuildModelAnimation(const ModelFile& file) {
 
         if (!alleZeiten.empty()) {
             std::vector<Matrix44> welt(file.nodes.size());
+            std::vector<Matrix3> szene(nodes_.size());   // Weltlage in Max zum selben Zeitpunkt
+            schnellkeys::WeltZerleger zerleger(ip_);
 
             for (double timeMs : alleZeiten) {
                 const TimeValue t = MsToTicks(base + timeMs,
@@ -2604,8 +2639,27 @@ void SceneBuilder::BuildModelAnimation(const ModelFile& file) {
                         source.parent < 0)
                         tm = tm * ToMatrix3(UpAxisMatrix(), 1.0f);
 
-                    nodes_[n]->SetNodeTM(t, tm);
                     ++stats_.keys;
+                    if (gesammelt[n] == 0) {
+                        SuspendAnimate();
+                        AnimateOn();
+                        nodes_[n]->SetNodeTM(t, tm);
+                        ResumeAnimate();
+                        szene[n] = nodes_[n]->GetNodeTM(t);
+                        continue;
+                    }
+                    const size_t p = static_cast<size_t>(std::max(0, source.parent));
+                    const bool elternHier = source.parent >= 0 && p < nodes_.size() &&
+                                            nodes_[p] != nullptr &&
+                                            nodes_[p] == nodes_[n]->GetParentNode();
+                    Point3 kp;
+                    ::Quat kq;
+                    ScaleValue ks;
+                    zerleger.Zerlege(tm, elternHier ? szene[p] : nodes_[n]->GetParentTM(t),
+                                     kp, kq, ks, szene[n]);
+                    spuren[n].Pos(t, kp);
+                    spuren[n].Rot(t, kq);
+                    spuren[n].Skala(t, ks);
                 }
             }
         }
@@ -2719,6 +2773,9 @@ void SceneBuilder::BuildModelAnimation(const ModelFile& file) {
         totalMs = std::max(totalMs, base + clip.durationMs);
         ++stats_.clips;
     }
+
+    for (size_t n = 0; n < spuren.size(); ++n)
+        if (gesammelt[n] != 0) spuren[n].Schreibe(GetTicksPerFrame());
 
     if (ip_ != nullptr && totalMs > 0.0) {
         ip_->SetAnimRange(Interval(0, MsToTicks(totalMs, options_.snapKeysToFrames, keyStepMs_)));
@@ -3170,11 +3227,21 @@ bool SceneBuilder::BuildXSkin(const XFile& file) {
             continue;
         }
 
-        // update = TRUE nur beim LETZTEN, sonst rechnet Max die
-        // Gewichtstabelle bei jedem Bone neu durch.
+        // Reihenfolge wie im .model-Zweig (BuildModelSkin)
+        const size_t vertexCount = source.positions.size();
+        bool alleGewichtet = !schnellkeys::AlterWeg() && vertexCount > 0;
+        for (size_t v = 0; v < vertexCount && alleGewichtet; ++v) {
+            bool eigenes = false;
+            for (size_t at = v * 4; at < v * 4 + 4 && at < source.weights.size() && !eigenes; ++at) {
+                const size_t bone = source.boneIndices[at];
+                eigenes = source.weights[at] > 0.0f && bone < nodes_.size() && nodes_[bone] != nullptr;
+            }
+            alleGewichtet = eigenes;
+        }
+        if (alleGewichtet) node->EvalWorldState(0);
         for (size_t i = 0; i < boneList.size(); ++i) {
             const bool last = (i + 1 == boneList.size());
-            skinImport->AddBoneEx(nodes_[boneList[i]], last ? TRUE : FALSE);
+            skinImport->AddBoneEx(nodes_[boneList[i]], last && !alleGewichtet ? TRUE : FALSE);
         }
 
         // Bind-Pose: bei .x IST Frame 0 die Bind-Pose, und die
@@ -3187,10 +3254,10 @@ bool SceneBuilder::BuildXSkin(const XFile& file) {
             skinImport->SetSkinTm(nodes_[index], meshTm, boneTm);
         }
 
-        const size_t vertexCount = source.positions.size();
         int rejected = 0;
 
-        for (size_t v = 0; v < vertexCount; ++v) {
+        for (size_t z = 0; z < vertexCount; ++z) {
+            const size_t v = !alleGewichtet ? z : (z == 0 ? vertexCount - 1 : z - 1);
             Tab<INode*> tabBones;
             Tab<float>  tabWeights;
 
@@ -3349,6 +3416,20 @@ void SceneBuilder::BuildXAnimation(const XFile& file) {
             }
         }
 
+        // Wie im .model-Zweig: Keys sammeln, am Stueck schreiben. Die
+        // Elternlage kommt hier aus der Szene - der Elternteil hat seine
+        // Keys schon, und mit Reduktion fehlen ihm welche.
+        schnellkeys::KnochenSpur spur;
+        Control* tmc = node->GetTMController();
+        const bool sammeln = tmc != nullptr && tmc->ClassID() == Class_ID(PRS_CONTROL_CLASS_ID, 0) &&
+                             spur.Uebernimm(node, tmc->GetRotationController(), tmc->GetPositionController(),
+                                            tmc->GetScaleController());
+        std::unique_ptr<schnellkeys::WeltZerleger> zerleger;
+        if (sammeln) {
+            spur.Sammle();
+            zerleger = std::make_unique<schnellkeys::WeltZerleger>(ip_);
+        }
+
         for (size_t f = 0; f < frameCount; ++f) {
             if (!keep[f]) continue;
 
@@ -3358,9 +3439,23 @@ void SceneBuilder::BuildXAnimation(const XFile& file) {
             // faellt also erst in der Animation auf.
             const Matrix44 world = XBoneWorld(bone, static_cast<int>(f));
             Matrix3 tm = ToMatrix3(world, options_.scale);
-            node->SetNodeTM(FrameToTicks(static_cast<int>(f) + offset), tm);
+            const TimeValue t = FrameToTicks(static_cast<int>(f) + offset);
             ++stats_.keys;
+            if (!sammeln) {
+                node->SetNodeTM(t, tm);
+                continue;
+            }
+            Point3 kp;
+            ::Quat kq;
+            ScaleValue ks;
+            Matrix3 lage;
+            zerleger->Zerlege(tm, node->GetParentTM(t), kp, kq, ks, lage);
+            spur.Pos(t, kp);
+            spur.Rot(t, kq);
+            spur.Skala(t, ks);
         }
+        if (sammeln) spur.Schreibe(GetTicksPerFrame());
+        zerleger.reset();   // ab hier wieder im Animationsmodus
 
         // Der vierte Wert je Frame ist ein Sichtbarkeitsschalter.
         if (bone.HasVisible() && options_.visibilityTracks) {
